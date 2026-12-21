@@ -257,4 +257,16 @@ end
 
     res = jvp(fdm, partial_nondet_returning, (3.1, 2.7))
     @test res[2] ≈ 2.7
+
+    @testset "output whose length changes with the perturbation" begin
+        # A function that returns real values for some perturbations and complex values for
+        # others used to fail with a bare `DimensionMismatch` from inside the stencil.
+        x0 = fill(0.5, 10)  # sum(x0) == 5.0, the branch point below
+        f = x -> sum(x) > 5.0 ? zeros(10) : zeros(ComplexF64, 10)
+        @test_throws ArgumentError jacobian(fdm, f, x0)
+        @test_throws ArgumentError j′vp(fdm, f, zeros(10), x0)
+
+        # converting the output to a consistent type is the documented way out
+        @test size(jacobian(fdm, x -> complex.(f(x)), x0)[1]) == (20, 10)
+    end
 end

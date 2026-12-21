@@ -6,21 +6,53 @@ Approximate the Jacobian of `f` at `x` using `fdm`. Results will be returned as 
 version of `x`, and `y_vec` the flattened version of `f(x...)`. Flattening performed by
 [`to_vec`](@ref).
 """
+function _output_length_error(n, n_out, n_seen)
+    return ArgumentError(
+        "the output of `f` changed length when `x[$n]` was perturbed: " *
+        "`to_vec(f(x))` returned $n_out elements for one perturbation and $n_seen for " *
+        "another. `jacobian` requires `f` to return the same shape and type for every " *
+        "perturbation. If `f` can return both real and complex values, convert its output " *
+        "to a consistent type, for example `complex(f(x))`.",
+    )
+end
+
 function jacobian(fdm, f, x::AbstractVector{<:Real}; len=nothing)
     len !== nothing && Base.depwarn(
         "`len` keyword argument to `jacobian` is no longer required " *
         "and will not be permitted in the future.",
          :jacobian
     )
-    ẏs = map(eachindex(x)) do n
+    idxs = eachindex(x)
+    ẏs = map(idxs) do n
+        n_out = Ref{Union{Nothing, Int}}(nothing)
         return fdm(zero(eltype(x))) do ε
             xn = x[n]
             try
                 x[n] = xn + ε
-                return copy(first(to_vec(f(x))))  # copy required incase `f(x)` returns something that aliases `x`
+                ẏ = copy(first(to_vec(f(x))))  # copy required incase `f(x)` returns something that aliases `x`
+                # `jacobian` needs `to_vec(f(x))` to keep the same length for every
+                # perturbation. A function that returns real values for some perturbations
+                # and complex values for others breaks that, and the finite difference
+                # stencil then fails with a bare `DimensionMismatch` that says nothing
+                # about `f`.
+                if n_out[] === nothing
+                    n_out[] = length(ẏ)
+                elseif length(ẏ) != n_out[]
+                    throw(_output_length_error(n, n_out[], length(ẏ)))
+                end
+                return ẏ
             finally
                 x[n] = xn  # Can't do `x[n] -= ϵ` as floating-point math is not associative
             end
+        end
+    end
+    # Columns can also disagree with each other if `f`'s output type depends on which
+    # entry is perturbed.
+    if !isempty(ẏs)
+        n_out = length(first(ẏs))
+        i = findfirst(ẏ -> length(ẏ) != n_out, ẏs)
+        if i !== nothing
+            throw(_output_length_error(collect(idxs)[i], n_out, length(ẏs[i])))
         end
     end
     return (reduce(hcat, ẏs), )
