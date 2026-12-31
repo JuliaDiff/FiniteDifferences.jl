@@ -49,6 +49,8 @@ struct UnadaptedFiniteDifferenceMethod{P,Q} <: FiniteDifferenceMethod{P,Q}
     max_range::Float64
     ∇f_magnitude_mult::Float64
     f_error_mult::Float64
+    exact_coefs::SVector{P,Rational{BigInt}}
+    exact_coefs_neighbourhood::NTuple{3,SVector{P,Rational{BigInt}}}
 end
 
 """
@@ -100,6 +102,8 @@ struct AdaptedFiniteDifferenceMethod{
     max_range::Float64
     ∇f_magnitude_mult::Float64
     f_error_mult::Float64
+    exact_coefs::SVector{P,Rational{BigInt}}
+    exact_coefs_neighbourhood::NTuple{3,SVector{P,Rational{BigInt}}}
     bound_estimator::E
 end
 
@@ -136,7 +140,7 @@ function FiniteDifferenceMethod(
     max_range::Real=Inf,
 ) where P
     _check_p_q(P, q)
-    coefs, coefs_neighbourhood, ∇f_magnitude_mult, f_error_mult = _coefs_mults(grid, q)
+    coefs, coefs_neighbourhood, ∇f_magnitude_mult, f_error_mult, exact, exact_nbhd = _coefs_mults(grid, q)
     return UnadaptedFiniteDifferenceMethod{P,q}(
         grid,
         coefs,
@@ -145,7 +149,9 @@ function FiniteDifferenceMethod(
         factor,
         max_range,
         ∇f_magnitude_mult,
-        f_error_mult
+        f_error_mult,
+        exact,
+        exact_nbhd
     )
 end
 function FiniteDifferenceMethod(grid::AbstractVector{Int}, q::Int; kw_args...)
@@ -238,7 +244,7 @@ for T in (UnadaptedFiniteDifferenceMethod, AdaptedFiniteDifferenceMethod)
         function (m::$T{P,Q})(f::TF, x::Real, step::Real) where {P,Q,TF}
             x = float(x)  # Assume that converting to float is desired, if it isn't already.
             fs = _eval_function(m, f, x, step)
-            return _compute_estimate(m, fs, x, step, m.coefs)
+            return _compute_estimate(m, fs, x, step, m.coefs, m.exact_coefs)
         end
     end
 end
@@ -255,11 +261,12 @@ function _compute_estimate(
     x::T,
     step::Real,
     coefs::SVector{P,Float64},
+    exact::SVector{P,Rational{BigInt}},
 ) where {P,Q,TF,T<:AbstractFloat}
     # If we substitute `T.(coefs)` in the expression below, then allocations occur. We
     # therefore perform the broadcasting first. See
     # https://github.com/JuliaLang/julia/issues/39151.
-    _coefs = T.(coefs)
+    _coefs = T === BigFloat ? T.(exact) : T.(coefs)
     return sum(fs .* _coefs) ./ T(step)^Q
 end
 
@@ -275,25 +282,20 @@ end
 
 function _coefs(grid, p, q)
     # For high precision on the `\`, we use `Rational`, and to prevent overflows we use
-    # `BigInt`. At the end we go to `Float64` for fast floating point math, rather than
-    # rational math.
+    # `BigInt`. Keep the exact result for inputs with higher precision.
     C = [Rational{BigInt}(g)^i for i in 0:(p - 1), g in grid]
     x = zeros(Rational{BigInt}, p)
     x[q + 1] = factorial(big(q))
-    return SVector{p}(Float64.(C \ x))
+    return SVector{p}(C \ x)
 end
 
-const _COEFFS_MULTS_CACHE = Dict{
-    Tuple{SVector,Integer},  # Keys: (grid, q)
-    # Values: (coefs, coefs_neighbourhood, ∇f_magnitude_mult, f_error_mult)
-    Tuple{SVector,Tuple{Vararg{SVector}},Float64,Float64}
-}()
+const _COEFFS_MULTS_CACHE = Dict{Tuple{SVector,Integer},Any}()
 
 # Compute coefficients for the method and cache the result.
 function _coefs_mults(grid::SVector{P, Int}, q::Integer) where P
     return get!(_COEFFS_MULTS_CACHE, (grid, q)) do
         # Compute coefficients for derivative estimate.
-        coefs = _coefs(grid, P, q)
+        exact = _coefs(grid, P, q)
         # Compute coefficients for a neighbourhood estimate.
         if all(grid .>= 0)
             coefs_neighbourhood = (
@@ -315,9 +317,12 @@ function _coefs_mults(grid::SVector{P, Int}, q::Integer) where P
             )
         end
         # Compute multipliers.
-        ∇f_magnitude_mult = sum(abs.(coefs .* grid .^ P)) / factorial(big(P))
-        f_error_mult = sum(abs.(coefs))
-        return coefs, coefs_neighbourhood, ∇f_magnitude_mult, f_error_mult
+        coefs = Float64.(exact)
+        exact_nbhd = coefs_neighbourhood
+        coefs_neighbourhood = map(c -> Float64.(c), exact_nbhd)
+        ∇f_magnitude_mult = Float64(sum(abs.(exact .* big.(grid) .^ P)) / factorial(big(P)))
+        f_error_mult = Float64(sum(abs, exact))
+        return coefs, coefs_neighbourhood, ∇f_magnitude_mult, f_error_mult, exact, exact_nbhd
     end
 end
 
@@ -387,9 +392,9 @@ function _estimate_magnitudes(
     fs = finite_or_zero(fs)
     # Estimate magnitude of `∇f` in a neighbourhood of `x`.
     ∇fs = SVector{3}(
-        _compute_estimate(m, fs, x, step, m.coefs_neighbourhood[1]),
-        _compute_estimate(m, fs, x, step, m.coefs_neighbourhood[2]),
-        _compute_estimate(m, fs, x, step, m.coefs_neighbourhood[3])
+        _compute_estimate(m, fs, x, step, m.coefs_neighbourhood[1], m.exact_coefs_neighbourhood[1]),
+        _compute_estimate(m, fs, x, step, m.coefs_neighbourhood[2], m.exact_coefs_neighbourhood[2]),
+        _compute_estimate(m, fs, x, step, m.coefs_neighbourhood[3], m.exact_coefs_neighbourhood[3])
     )
     ∇fs = finite_or_zero(∇fs)
     ∇f_magnitude = maximum(maximum.(abs, ∇fs))
@@ -451,7 +456,7 @@ for direction in [:forward, :central, :backward]
             _check_p_q(p, q)
             grid = $grid_fun(p)
             geom && (grid = _exponentiate_grid(grid))
-            coefs, coefs_nbhd, ∇f_magnitude_mult, f_error_mult = _coefs_mults(grid, q)
+            coefs, coefs_nbhd, ∇f_magnitude_mult, f_error_mult, exact, exact_nbhd = _coefs_mults(grid, q)
             if adapt >= 1
                 bound_estimator = $fdm_fun(
                     # We need to increase the order by two to be able to estimate the
@@ -473,6 +478,8 @@ for direction in [:forward, :central, :backward]
                     max_range,
                     ∇f_magnitude_mult,
                     f_error_mult,
+                    exact,
+                    exact_nbhd,
                     bound_estimator
                 )
             else
@@ -484,7 +491,9 @@ for direction in [:forward, :central, :backward]
                     factor,
                     max_range,
                     ∇f_magnitude_mult,
-                    f_error_mult
+                    f_error_mult,
+                    exact,
+                    exact_nbhd
                 )
             end
         end
@@ -596,7 +605,7 @@ function extrapolate_fdm(
     (power == 1 && _is_symmetric(m)) && (power = 2)
     return extrapolate(
         step -> m(f, x, step),
-        float(initial_step);
+        x isa BigFloat ? BigFloat(initial_step) : float(initial_step);
         power=power,
         breaktol=breaktol,
         kw_args...

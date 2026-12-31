@@ -177,3 +177,17 @@ struct NotAFunction end # not <: Function on purpose, cf #224
         end
     end
 end
+
+@testset "BigFloat precision" begin
+    for bits in (128, 256)
+        setprecision(BigFloat, bits) do
+            x = BigFloat(1)
+            tolerance = BigFloat(2)^(-bits * 3 ÷ 4)
+            method = central_fdm(5, 1)
+            @test abs(method(sin, x) - cos(x)) < tolerance
+            @test abs(method(sin, x, BigFloat(2)^(-bits ÷ 5)) - cos(x)) < 10tolerance
+            estimate, _ = extrapolate_fdm(central_fdm(2, 1), sin, x)
+            @test abs(estimate - cos(x)) < tolerance
+        end
+    end
+end
